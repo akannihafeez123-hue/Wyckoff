@@ -1,0 +1,982 @@
+#!/usr/bin/env node
+// WYCKOFF INSTITUTIONAL STAGE EXECUTION — SINGLE-FILE EDITION
+// Node.js 20+. One source file; package.json installs the PostgreSQL driver.
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import process from 'node:process';
+const externalRequire = createRequire(import.meta.url);
+// Tiny .env reader so dotenv is not required.
+try {
+  const envPath = path.resolve(process.cwd(), '.env');
+  if (fs.existsSync(envPath)) for (const raw of fs.readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const line = raw.trim(); if (!line || line.startsWith('#')) continue;
+    const i = line.indexOf('='); if (i < 1) continue;
+    const key = line.slice(0, i).trim(); let value = line.slice(i + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) value = value.slice(1, -1);
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+} catch (e) { console.warn('Could not read .env:', e.message); }
+const __modules = Object.create(null), __cache = Object.create(null);
+function __define(id, factory) { __modules[id] = factory; }
+function __resolve(from, request) {
+  if (!request.startsWith('.')) return request;
+  const parts = from.split('/'); parts.pop();
+  for (const p of request.split('/')) { if (p === '.' || !p) continue; if (p === '..') parts.pop(); else parts.push(p); }
+  let id = parts.join('/'); if (!id.endsWith('.js')) id += '.js'; return id;
+}
+function __require(from, request) {
+  const id = __resolve(from, request);
+  if (!id.endsWith('.js')) return externalRequire(id);
+  if (__cache[id]) return __cache[id].exports;
+  const factory = __modules[id]; if (!factory) throw new Error('Bundled module not found: ' + id);
+  const module = { exports: {} }; __cache[id] = module;
+  factory(module.exports, (r) => __require(id, r)); return module.exports;
+}
+
+__define("config.js", (exports, require) => {
+
+
+const num = (key, fallback) => {
+  const n = Number(process.env[key]);
+  return Number.isFinite(n) ? n : fallback;
+};
+const bool = (key, fallback) => process.env[key] == null ? fallback : /^(1|true|yes)$/i.test(process.env[key]);
+const list = (key, fallback) => (process.env[key] || fallback).split(',').map(x => x.trim()).filter(Boolean);
+
+const config = {
+  port: num('PORT', 3000),
+  databaseUrl: process.env.DATABASE_URL || '',
+  pgSsl: bool('PG_SSL', true),
+  pgPoolMax: num('PG_POOL_MAX', 5),
+  telegramToken: process.env.TELEGRAM_BOT_TOKEN || '',
+  telegramChatId: process.env.TELEGRAM_CHAT_ID || '',
+  exchanges: list('EXCHANGES', 'bybit,bitget'),
+  marketCategory: process.env.MARKET_CATEGORY || 'linear',
+  quoteAsset: process.env.QUOTE_ASSET || 'USDT',
+  universeLimit: num('UNIVERSE_LIMIT', 0),
+  minTurnover: num('MIN_24H_TURNOVER_USDT', 1000000),
+  concurrency: Math.max(1, num('SCAN_CONCURRENCY', 5)),
+  batchSize: Math.max(1, num('SCAN_BATCH_SIZE', 40)),
+  scanIntervalMs: Math.max(15000, num('SCAN_INTERVAL_MS', 60000)),
+  cooldownMinutes: num('SYMBOL_COOLDOWN_MINUTES', 240),
+  timeframes: list('TIMEFRAMES', '4h,1h,15m,5m'),
+  primaryTf: process.env.PRIMARY_TIMEFRAME || '4h',
+  entryTf: process.env.ENTRY_TIMEFRAME || '5m',
+  minScore: num('MIN_WYCKOFF_SCORE', 75),
+  minPhaseConfidence: num('MIN_PHASE_CONFIDENCE', 65),
+  minRR: num('MIN_RISK_REWARD', 1.5),
+  maxEntryExtensionAtr: num('MAX_ENTRY_EXTENSION_ATR', 1.8),
+  requireSweep: bool('REQUIRE_LIQUIDITY_SWEEP', true),
+  plvdRequireAll: bool('PLVD_REQUIRE_ALL_DIRECTIONAL_POOLS', true),
+  minPoolCount: num('PLVD_MIN_DIRECTIONAL_POOLS', 1),
+  requireClosed: bool('REQUIRE_CLOSED_CANDLES', true),
+  timeoutMs: num('HTTP_TIMEOUT_MS', 12000),
+  retries: num('REQUEST_RETRIES', 2),
+  logLevel: process.env.LOG_LEVEL || 'info'
+};
+
+exports.config = config;
+});
+
+__define("database/store.js", (exports, require) => {
+const {config} = require("../config.js");
+const {log} = require("../logger.js");
+const {buildCampaignState} = require("../wyckoff/campaign-state.js");
+const pg = require("pg");
+
+
+
+
+const {Pool}=pg;
+let pool=null;
+function dbEnabled(){return !!config.databaseUrl;}
+async function initDb(){
+  if(!dbEnabled()){log.warn('DATABASE_URL not set; running without durable persistence');return;}
+  pool=new Pool({connectionString:config.databaseUrl,max:config.pgPoolMax,ssl:config.pgSsl?{rejectUnauthorized:false}:false,
+    idleTimeoutMillis:30000,connectionTimeoutMillis:10000});
+  await pool.query('SELECT 1');
+  await pool.query("CREATE TABLE IF NOT EXISTS wyckoff_campaigns (\n  id BIGSERIAL PRIMARY KEY,\n  exchange TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,\n  phase TEXT NOT NULL, direction TEXT NOT NULL, confidence INTEGER NOT NULL DEFAULT 0,\n  score INTEGER NOT NULL DEFAULT 0, state JSONB NOT NULL,\n  first_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n  invalidated_at TIMESTAMPTZ,\n  UNIQUE(exchange,symbol,timeframe)\n);\nCREATE TABLE IF NOT EXISTS wyckoff_signals (\n  id BIGSERIAL PRIMARY KEY, dedupe_key TEXT NOT NULL UNIQUE,\n  exchange TEXT NOT NULL, symbol TEXT NOT NULL, direction TEXT NOT NULL, timeframe TEXT NOT NULL,\n  score INTEGER NOT NULL, entry NUMERIC, stop NUMERIC, target NUMERIC,\n  payload JSONB NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), telegram_sent_at TIMESTAMPTZ\n);\nCREATE TABLE IF NOT EXISTS wyckoff_liquidity_pools (\n  id BIGSERIAL PRIMARY KEY, exchange TEXT NOT NULL, symbol TEXT NOT NULL, timeframe TEXT NOT NULL,\n  pool_id TEXT NOT NULL, side TEXT NOT NULL, level NUMERIC NOT NULL, touches INTEGER NOT NULL DEFAULT 1,\n  status TEXT NOT NULL DEFAULT 'PENDING', source_time BIGINT,\n  detected_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), last_seen TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n  swept_at BIGINT, UNIQUE(exchange,symbol,timeframe,pool_id)\n);\nCREATE TABLE IF NOT EXISTS wyckoff_scan_runs (\n  id BIGSERIAL PRIMARY KEY, started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n  finished_at TIMESTAMPTZ, exchange TEXT NOT NULL, symbols_seen INTEGER NOT NULL DEFAULT 0,\n  symbols_analyzed INTEGER NOT NULL DEFAULT 0, errors INTEGER NOT NULL DEFAULT 0\n);\nCREATE INDEX IF NOT EXISTS idx_campaign_active ON wyckoff_campaigns(exchange,phase,last_seen DESC);\nCREATE INDEX IF NOT EXISTS idx_signals_recent ON wyckoff_signals(created_at DESC);\nCREATE INDEX IF NOT EXISTS idx_pools_pending ON wyckoff_liquidity_pools(exchange,symbol,status);\n\nALTER TABLE wyckoff_liquidity_pools\n  ADD COLUMN IF NOT EXISTS active BOOLEAN NOT NULL DEFAULT TRUE;\nCREATE INDEX IF NOT EXISTS idx_pools_active_pending\n  ON wyckoff_liquidity_pools(exchange,symbol,timeframe,active,status);\n");
+  log.info('Neon/PostgreSQL connection established; schema verified');
+}
+async function query(sql,params=[]){if(!pool)return null;return pool.query(sql,params);}
+async function saveCampaign(exchange,symbol,tf,analysis){
+  if(!pool)return;
+  const p=analysis.primary;
+  const prior=await query('SELECT state FROM wyckoff_campaigns WHERE exchange=$1 AND symbol=$2 AND timeframe=$3', [exchange,symbol,tf]);
+  const previous=prior?.rows?.[0]?.state||null;
+  const memory=buildCampaignState(previous?.campaignMemory||null,analysis);
+  const snapshot={...analysis,campaignMemory:memory};
+  p.campaignMemory=memory;
+  await query(`INSERT INTO wyckoff_campaigns(exchange,symbol,timeframe,phase,direction,confidence,score,state,last_seen)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,NOW())
+    ON CONFLICT(exchange,symbol,timeframe) DO UPDATE SET phase=EXCLUDED.phase,direction=EXCLUDED.direction,
+    confidence=EXCLUDED.confidence,score=EXCLUDED.score,state=EXCLUDED.state,last_seen=NOW(),
+    invalidated_at=CASE WHEN EXCLUDED.state->'primary'->'execution'->>'status'='INVALIDATED' THEN NOW() ELSE wyckoff_campaigns.invalidated_at END`,
+    [exchange,symbol,tf,p.phase,p.direction,p.confidence,analysis.score,JSON.stringify(snapshot)]);
+}
+async function savePools(exchange,symbol,tf,pools){
+  if(!pool)return;
+  await query(`UPDATE wyckoff_liquidity_pools SET active=FALSE
+    WHERE exchange=$1 AND symbol=$2 AND timeframe=$3`,[exchange,symbol,tf]);
+  for(const p of (pools||[])) await query(`INSERT INTO wyckoff_liquidity_pools
+    (exchange,symbol,timeframe,pool_id,side,level,touches,status,source_time,last_seen,swept_at,active)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,NOW(),$10,TRUE)
+    ON CONFLICT(exchange,symbol,timeframe,pool_id) DO UPDATE SET
+    level=EXCLUDED.level,touches=EXCLUDED.touches,
+    status=CASE WHEN wyckoff_liquidity_pools.status='SWEPT' THEN 'SWEPT' ELSE EXCLUDED.status END,
+    last_seen=NOW(),swept_at=COALESCE(wyckoff_liquidity_pools.swept_at,EXCLUDED.swept_at),active=TRUE`,
+    [exchange,symbol,tf,p.poolId,p.side,p.level,p.touches,p.status,p.sourceTime,p.sweptAt]);
+}
+async function getPoolCounts(exchange,symbol,tf){
+  if(!pool)return {total:0,swept:0,pending:0};
+  const r=await query(`SELECT COUNT(*)::int total,COUNT(*) FILTER(WHERE status='SWEPT')::int swept,
+    COUNT(*) FILTER(WHERE status='PENDING')::int pending FROM wyckoff_liquidity_pools WHERE exchange=$1 AND symbol=$2 AND timeframe=$3 AND active=TRUE`,[exchange,symbol,tf]);
+  return r?.rows?.[0]||{total:0,swept:0,pending:0};
+}
+async function saveSignal(signal){
+  if(!pool)return {inserted:true};
+  const r=await query(`INSERT INTO wyckoff_signals(dedupe_key,exchange,symbol,direction,timeframe,score,entry,stop,target,payload)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT(dedupe_key) DO NOTHING RETURNING id`,
+    [signal.dedupeKey,signal.exchange,signal.symbol,signal.direction,signal.timeframe,signal.score,signal.entry,signal.stop,signal.target,JSON.stringify(signal)]);
+  return {inserted:(r?.rowCount||0)>0,id:r?.rows?.[0]?.id};
+}
+async function markTelegramSent(dedupeKey){await query('UPDATE wyckoff_signals SET telegram_sent_at=NOW() WHERE dedupe_key=$1',[dedupeKey]);}
+async function getActiveCampaigns(limit=30){
+  if(!pool)return [];
+  const r=await query(`SELECT exchange,symbol,timeframe,phase,direction,confidence,score,last_seen,state
+    FROM wyckoff_campaigns WHERE last_seen>NOW()-INTERVAL '24 hours' ORDER BY last_seen DESC LIMIT $1`,[limit]);
+  return r?.rows||[];
+}
+async function closeDb(){if(pool)await pool.end();}
+
+exports.dbEnabled = dbEnabled;
+exports.initDb = initDb;
+exports.query = query;
+exports.saveCampaign = saveCampaign;
+exports.savePools = savePools;
+exports.getPoolCounts = getPoolCounts;
+exports.saveSignal = saveSignal;
+exports.markTelegramSent = markTelegramSent;
+exports.getActiveCampaigns = getActiveCampaigns;
+exports.closeDb = closeDb;
+});
+
+__define("exchanges/index.js", (exports, require) => {
+const {config} = require("../config.js");
+const {getJson} = require("../utils/http.js");
+
+
+
+const tfBybit = {'5m':'5','15m':'15','1h':'60','4h':'240','1d':'D'};
+const tfBitget = {'5m':'5m','15m':'15m','1h':'1H','4h':'4H','1d':'1D'};
+const base = {
+  bybit:'https://api.bybit.com',
+  bitget:'https://api.bitget.com'
+};
+
+async function bybitUniverse() {
+  let cursor='', all=[];
+  do {
+    const q=new URLSearchParams({category:config.marketCategory, limit:'1000'});
+    if(cursor) q.set('cursor',cursor);
+    const j=await getJson(`${base.bybit}/v5/market/instruments-info?${q}`);
+    if(j.retCode!==0) throw new Error(`Bybit instruments: ${j.retMsg}`);
+    all.push(...(j.result?.list||[])); cursor=j.result?.nextPageCursor||'';
+  } while(cursor);
+  const tick=await getJson(`${base.bybit}/v5/market/tickers?category=${config.marketCategory}`);
+  const ticks=new Map((tick.result?.list||[]).map(x=>[x.symbol,x]));
+  return all.filter(x=>x.status==='Trading' && x.quoteCoin===config.quoteAsset && x.contractType?.includes('Linear'))
+    .map(x=>({symbol:x.symbol, turnover:Number(ticks.get(x.symbol)?.turnover24h||0), exchange:'bybit'}))
+    .filter(x=>x.turnover>=config.minTurnover);
+}
+async function bitgetUniverse() {
+  const [inst,tick]=await Promise.all([
+    getJson(`${base.bitget}/api/v2/mix/market/contracts?productType=USDT-FUTURES`),
+    getJson(`${base.bitget}/api/v2/mix/market/tickers?productType=USDT-FUTURES`)
+  ]);
+  if(inst.code!=='00000') throw new Error(`Bitget contracts: ${inst.msg}`);
+  const ticks=new Map((tick.data||[]).map(x=>[x.symbol,x]));
+  return (inst.data||[]).filter(x=>x.symbolStatus==='normal' && x.quoteCoin===config.quoteAsset)
+    .map(x=>({symbol:x.symbol,turnover:Number(ticks.get(x.symbol)?.usdtVolume||0),exchange:'bitget'}))
+    .filter(x=>x.turnover>=config.minTurnover);
+}
+async function getUniverse(exchange) {
+  const rows=exchange==='bybit'?await bybitUniverse():exchange==='bitget'?await bitgetUniverse():[];
+  rows.sort((a,b)=>b.turnover-a.turnover);
+  return config.universeLimit>0?rows.slice(0,config.universeLimit):rows;
+}
+async function getCandles(exchange,symbol,timeframe,limit=240) {
+  if(exchange==='bybit'){
+    const interval=tfBybit[timeframe]; if(!interval) throw new Error(`Unsupported timeframe ${timeframe}`);
+    const j=await getJson(`${base.bybit}/v5/market/kline?category=${config.marketCategory}&symbol=${symbol}&interval=${interval}&limit=${limit}`);
+    if(j.retCode!==0) throw new Error(j.retMsg);
+    return (j.result?.list||[]).map(x=>({time:Number(x[0]),open:+x[1],high:+x[2],low:+x[3],close:+x[4],volume:+x[5],turnover:+x[6]})).sort((a,b)=>a.time-b.time);
+  }
+  if(exchange==='bitget'){
+    const gran=tfBitget[timeframe]; if(!gran) throw new Error(`Unsupported timeframe ${timeframe}`);
+    const j=await getJson(`${base.bitget}/api/v2/mix/market/candles?productType=USDT-FUTURES&symbol=${symbol}&granularity=${gran}&limit=${limit}`);
+    if(j.code!=='00000') throw new Error(j.msg);
+    return (j.data||[]).map(x=>({time:Number(x[0]),open:+x[1],high:+x[2],low:+x[3],close:+x[4],volume:+x[5],turnover:+x[6]})).sort((a,b)=>a.time-b.time);
+  }
+  throw new Error(`Unsupported exchange ${exchange}`);
+}
+
+exports.getUniverse = getUniverse;
+exports.getCandles = getCandles;
+});
+
+__define("index.js", (exports, require) => {
+const {config} = require("./config.js");
+const {initDb,closeDb} = require("./database/store.js");
+const {startTelegram,stopTelegram} = require("./telegram/bot.js");
+const {startServer,updateHealth} = require("./server.js");
+const {runScan} = require("./scanner/scan.js");
+const {log} = require("./logger.js");
+
+
+});
+
+__define("logger.js", (exports, require) => {
+
+const levels = {debug:10,info:20,warn:30,error:40};
+const threshold = levels[process.env.LOG_LEVEL || 'info'] ?? 20;
+const log = Object.fromEntries(Object.entries(levels).map(([name, n]) => [name, (...args) => {
+  if (n >= threshold) console.log(new Date().toISOString(), name.toUpperCase(), ...args);
+}]));
+
+exports.log = log;
+});
+
+__define("scanner/scan.js", (exports, require) => {
+const {config} = require("../config.js");
+const {getUniverse,getCandles} = require("../exchanges/index.js");
+const {mapLimit} = require("../utils/http.js");
+const {analyzeWyckoff} = require("../wyckoff/engine.js");
+const {qualify} = require("../validation/qualifier.js");
+const {saveCampaign,saveSignal,markTelegramSent,savePools,getPoolCounts} = require("../database/store.js");
+const {sendTelegram} = require("../telegram/bot.js");
+const {log} = require("../logger.js");
+const {updateHealth} = require("../server.js");
+
+
+
+
+
+
+
+
+
+
+const candleCache=new Map();
+async function candles(exchange,symbol,tf){
+  const key=`${exchange}:${symbol}:${tf}`, cached=candleCache.get(key);
+  if(cached&&Date.now()-cached.at<15000)return cached.rows;
+  const rows=await getCandles(exchange,symbol,tf,240);
+  candleCache.set(key,{at:Date.now(),rows});return rows;
+}
+async function analyzeSymbol(item){
+  const frames={};
+  for(const tf of config.timeframes)frames[tf]=await candles(item.exchange,item.symbol,tf);
+  const result=analyzeWyckoff(frames,config.primaryTf);
+  const p=result.primary;
+  await savePools(item.exchange,item.symbol,config.primaryTf,p.pools||[]);
+  const poolCounts=await getPoolCounts(item.exchange,item.symbol,config.primaryTf);
+  p.liquidity.persistent={...poolCounts};
+  await saveCampaign(item.exchange,item.symbol,config.primaryTf,result);
+  const q=qualify(item.exchange,item.symbol,frames,result);
+  if(q.ok){
+    const saved=await saveSignal(q.signal);
+    if(saved.inserted){
+      const s=q.signal;
+      const message=`🏛 <b>WYCKOFF CAMPAIGN QUALIFIED</b>\\n\\n<b>${s.symbol}</b> · ${s.direction}\\nExchange: ${s.exchange}\\nCampaign: ${s.phase} · Phase ${s.phaseStage}\\nScore: <b>${s.score}/100</b>\\nConfidence: ${s.confidence}/100\\nTimeframe: ${s.timeframe}\\n\\nEntry: <code>${s.entry}</code>\\nInvalidation: <code>${s.stop}</code>\\n2R reference target: <code>${s.target}</code>\\nR:R: ${s.rr}\\n\\nDirectional PLVD pools: ${s.liquidity?.swept||0}/${s.liquidity?.total||0} swept; ${s.liquidity?.pending||0} pending\\nStage execution: ${s.execution?.status||'READY'} — ${s.execution?.reason||'Stage gate passed'}\\nEvidence: ${s.explanation}\\nEvents: ${s.events.join(', ')||'N/A'}\\n\\n<i>Heuristic market analysis; not a guarantee of performance.</i>`;
+      try{await sendTelegram(message);await markTelegramSent(s.dedupeKey);}catch(e){log.error('Telegram delivery failed',s.symbol,e.message);}
+      log.info('QUALIFIED',item.exchange,item.symbol,s.direction,s.score);
+    }
+  } else if(p.phase!=='UNKNOWN' && p.phase!=='UNCONFIRMED'){
+    log.info('CAMPAIGN WATCH',item.exchange,item.symbol,p.phase,`Phase ${p.phaseStage}`,`score=${result.score}`,`directional pools ${p.directionalLiquidity?.swept||0}/${p.directionalLiquidity?.total||0}, ${p.directionalLiquidity?.pending||0} pending`,`stage=${p.execution?.status||'WATCH'}`,`gate=${q.reason}`);
+  }
+  return {ok:true,phase:p.phase,phaseStage:p.phaseStage,score:result.score,qualified:q.ok,reason:q.reason};
+}
+let scanning=false;
+async function runScan(){
+  if(scanning){log.warn('Scan skipped: previous scan still running');return;}
+  scanning=true;let universeCount=0,analyzed=0,errors=0;
+  const started=Date.now();
+  try{
+    for(const exchange of config.exchanges){
+      const universe=await getUniverse(exchange);universeCount+=universe.length;
+      log.info(`${exchange}: ${universe.length} eligible contracts`);
+      for(let i=0;i<universe.length;i+=config.batchSize){
+        const batch=universe.slice(i,i+config.batchSize);
+        const results=await mapLimit(batch,config.concurrency,async item=>{
+          const r=await analyzeSymbol(item);analyzed++;if(!r.ok)errors++;return r;
+        });
+        errors+=results.filter(x=>x?.error).length;
+      }
+    }
+    updateHealth({lastScan:new Date().toISOString(),universeCount,analyzed,errors});
+    log.info(`Scan complete in ${Date.now()-started}ms; universe=${universeCount}, analyzed=${analyzed}, errors=${errors}`);
+  }catch(e){errors++;log.error('Scan cycle failed',e.stack||e.message);updateHealth({errors});}
+  finally{scanning=false;}
+}
+
+exports.runScan = runScan;
+});
+
+__define("server.js", (exports, require) => {
+const {config} = require("./config.js");
+const http = require("node:http");
+
+
+let health={running:false,lastScan:null,universeCount:0,analyzed:0,errors:0};
+function updateHealth(patch){health={...health,...patch};}
+function getHealth(){return {...health};}
+function startServer(){
+  const server=http.createServer((req,res)=>{
+    if(req.url==='/health'||req.url==='/'){
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({service:'wyckoff-intelligence',status:'ok',...health}));
+    }else{res.writeHead(404);res.end('Not found');}
+  });
+  server.listen(config.port,'0.0.0.0',()=>console.log(`Health server listening on ${config.port}`));
+  return server;
+}
+
+exports.updateHealth = updateHealth;
+exports.getHealth = getHealth;
+exports.startServer = startServer;
+});
+
+__define("telegram/bot.js", (exports, require) => {
+const {config} = require("../config.js");
+const {log} = require("../logger.js");
+const {getActiveCampaigns} = require("../database/store.js");
+const {getHealth} = require("../server.js");
+
+
+
+
+let offset=0, running=false;
+async function api(method,body={}){
+  const r=await fetch(`https://api.telegram.org/bot${config.telegramToken}/${method}`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+  const j=await r.json(); if(!j.ok)throw new Error(j.description||'Telegram API error'); return j.result;
+}
+async function sendTelegram(text,chatId=config.telegramChatId){
+  if(!config.telegramToken||!chatId)return false;
+  await api('sendMessage',{chat_id:chatId,text,parse_mode:'HTML',disable_web_page_preview:true});return true;
+}
+async function handle(msg){
+  const chat=String(msg.chat?.id||''), text=msg.text||'';
+  if(config.telegramChatId&&chat!==String(config.telegramChatId))return;
+  const cmd=text.split(/\\s+/)[0].split('@')[0];
+  if(cmd==='/start'||cmd==='/help')return sendTelegram('🏛 <b>WYCKOFF INTELLIGENCE</b>\\n/status — engine health\\n/campaigns — active campaigns\\n/report SYMBOL — campaign summary\n/stages — stage execution guide',chat);
+  if(cmd==='/status'){const h=getHealth();return sendTelegram(`🏛 <b>WYCKOFF STATUS</b>\\nRunning: ${h.running}\\nLast scan: ${h.lastScan||'not yet'}\\nUniverse: ${h.universeCount}\\nAnalyzed: ${h.analyzed}\\nErrors: ${h.errors}`,chat);}
+  if(cmd==='/stages')return sendTelegram('🏛 <b>WYCKOFF STAGE EXECUTION</b>\nA — Observe preliminary stopping action and automatic reaction.\nB — Build range and map liquidity.\nC — Validate Spring/UTAD with a subsequent test.\nD — Require SOS/SOW then LPS/LPSY hold.\nE — Manage continuation while structure remains valid.\n\nOnly READY campaigns can alert. INVALIDATED campaigns are blocked. Alerts only; no exchange orders.',chat);
+  if(cmd==='/campaigns'){
+    const rows=await getActiveCampaigns(20);
+    return sendTelegram(rows.length?'<b>ACTIVE CAMPAIGNS</b>\\n'+rows.map(x=>`${x.exchange} ${x.symbol} · ${x.phase} · Stage ${x.state?.primary?.phaseStage||'?'} · ${x.direction} · ${x.score}/100 · ${x.state?.primary?.execution?.status||'WATCH'}`).join('\\n'):'No persisted campaigns available.',chat);
+  }
+  if(cmd==='/report'){
+    const symbol=text.split(/\\s+/)[1]?.toUpperCase();
+    const rows=await getActiveCampaigns(100);
+    const found=symbol?rows.filter(x=>x.symbol===symbol):[];
+    return sendTelegram(found.length?found.map(x=>`${x.symbol} ${x.exchange}\\n${x.phase} · Stage ${x.state?.primary?.phaseStage}\\nScore ${x.score}/100 · Confidence ${x.confidence}\\nDirectional PLVD ${x.state?.primary?.directionalLiquidity?.swept||0}/${x.state?.primary?.directionalLiquidity?.total||0} swept; ${x.state?.primary?.directionalLiquidity?.pending||0} pending\\nStage execution: ${x.state?.primary?.execution?.status||'WATCH'} — ${x.state?.primary?.execution?.reason||'No stage decision'}\nEvents: ${(x.state?.primary?.events||[]).slice(-8).map(e=>e.type).join(', ')}`).join('\\n\\n'):'No matching campaign found in the last 24 hours.',chat);
+  }
+  return sendTelegram('Unknown command. Send /help for available commands.',chat);
+}
+async function startTelegram(){
+  if(!config.telegramToken){log.warn('Telegram token not configured; notifications disabled');return;}
+  if(running)return;running=true;
+  (async()=>{while(running){try{
+    const updates=await api('getUpdates',{offset,timeout:25,allowed_updates:['message']});
+    for(const u of updates){offset=u.update_id+1;if(u.message)await handle(u.message).catch(e=>log.warn('Telegram command failed',e.message));}
+  }catch(e){log.warn('Telegram polling error',e.message);await new Promise(r=>setTimeout(r,2500));}}})();
+}
+function stopTelegram(){running=false;}
+
+exports.sendTelegram = sendTelegram;
+exports.startTelegram = startTelegram;
+exports.stopTelegram = stopTelegram;
+});
+
+__define("utils/http.js", (exports, require) => {
+const {config} = require("../config.js");
+
+async function getJson(url) {
+  let last;
+  for (let attempt=0; attempt<=config.retries; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+    try {
+      const res = await fetch(url, {signal: controller.signal, headers:{'user-agent':'WyckoffIntelligence/1.0'}});
+      if (!res.ok) throw new Error(`HTTP ${res.status} ${url}`);
+      return await res.json();
+    } catch (e) {
+      last=e;
+      if (attempt < config.retries) await new Promise(r=>setTimeout(r, 350*(attempt+1)));
+    } finally { clearTimeout(timer); }
+  }
+  throw last;
+}
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length); let cursor=0;
+  const workers=Array.from({length:Math.min(limit,items.length)}, async()=>{
+    while(true){const i=cursor++; if(i>=items.length) return;
+      try {out[i]=await fn(items[i],i);} catch(e){out[i]={error:e.message};}
+    }
+  });
+  await Promise.all(workers); return out;
+}
+
+exports.getJson = getJson;
+exports.mapLimit = mapLimit;
+});
+
+__define("validation/qualifier.js", (exports, require) => {
+const {config} = require("../config.js");
+const {atr} = require("../wyckoff/indicators.js");
+
+
+
+function qualify(exchange,symbol,frames,result){
+  const p=result.primary;
+  const entryFrame=frames[config.entryTf]||frames['15m']||frames[config.primaryTf];
+  const candles=frames[config.primaryTf]||[];
+
+  if(!result.eligibleHypothesis)return {ok:false,reason:'No actionable Wyckoff campaign'};
+  if(result.score<config.minScore)return {ok:false,reason:`Score ${result.score} below minimum ${config.minScore}`};
+  if(result.phaseConfidence<config.minPhaseConfidence)return {ok:false,reason:'Phase confidence below minimum'};
+  if(!['BULLISH','BEARISH'].includes(p.direction))return {ok:false,reason:'No directional bias'};
+
+  const validSpring=p.sequence?.springTestConfirmed;
+  const validUtad=p.sequence?.utadTestConfirmed;
+  const confirmedCampaign=(p.phaseStage==='D'||p.phaseStage==='E') ||
+    (p.direction==='BULLISH'&&validSpring) || (p.direction==='BEARISH'&&validUtad);
+  if(!confirmedCampaign)return {ok:false,reason:'Campaign has not completed its required reversal/test or strength sequence'};
+  if(p.execution?.status==='INVALIDATED')return {ok:false,reason:`CAMPAIGN INVALIDATED: ${p.execution.invalidationReason}`};
+  if(p.execution && !p.execution.canAlert)return {ok:false,reason:`STAGE ${p.phaseStage} ${p.execution.status}: ${p.execution.reason}`};
+
+  const directionalLiquidity=p.directionalLiquidity||{side:p.direction==='BULLISH'?'SELL_SIDE':'BUY_SIDE',total:0,swept:0,pending:0,pools:[]};
+  if(directionalLiquidity.total<config.minPoolCount)
+    return {ok:false,reason:`PLVD WAIT: only ${directionalLiquidity.total}/${config.minPoolCount} opposing-side pools mapped`};
+  if(config.requireSweep&&directionalLiquidity.swept<1)
+    return {ok:false,reason:`PLVD WAIT: no confirmed ${directionalLiquidity.side} liquidity sweep`};
+  if(config.plvdRequireAll&&directionalLiquidity.pending>0)
+    return {ok:false,reason:`PLVD WAIT: ${directionalLiquidity.pending} ${directionalLiquidity.side} pool(s) remain; ${directionalLiquidity.swept}/${directionalLiquidity.total} swept`};
+
+  if(!result.directionalConfirm)return {ok:false,reason:'No lower-timeframe directional confirmation'};
+  const last=candles.at(-2), e=entryFrame?.at(-2);
+  if(!last||!e)return {ok:false,reason:'Missing closed candle'};
+  const direction=p.direction==='BULLISH'?'BUY':'SELL';
+  const a=atr(candles.slice(0,-1))||p.atr||0;
+  if(!a)return {ok:false,reason:'ATR unavailable'};
+  const entry=e.close;
+  const stop=direction==='BUY'
+    ?Math.min(p.range.low,last.low)-a*.15
+    :Math.max(p.range.high,last.high)+a*.15;
+  const risk=Math.abs(entry-stop);
+  if(!risk||!Number.isFinite(risk))return {ok:false,reason:'Invalid stop distance'};
+  const target=direction==='BUY'?entry+risk*2:entry-risk*2;
+  const rr=Math.abs(target-entry)/risk;
+  if(rr<config.minRR)return {ok:false,reason:'Risk/reward below minimum'};
+  const extension=Math.abs(entry-last.close)/a;
+  if(extension>config.maxEntryExtensionAtr)return {ok:false,reason:'Entry too extended'};
+
+  return {ok:true,signal:{
+    exchange,symbol,direction,timeframe:config.primaryTf,score:result.score,
+    phase:p.phase,phaseStage:p.phaseStage,confidence:p.confidence,
+    entry,stop,target,rr:+rr.toFixed(2),
+    events:(p.events||[]).map(x=>x.type),liquidity:directionalLiquidity,
+    execution:p.execution||null,
+    dedupeKey:`${exchange}:${symbol}:${direction}:${config.primaryTf}:${Math.floor(last.time/1000)}`,
+    explanation:`${p.phase} Phase ${p.phaseStage}; ${p.reason}; MTF ${result.multiTimeframeAlignment}%`
+  }};
+}
+
+exports.qualify = qualify;
+});
+
+__define("wyckoff/campaign-state.js", (exports, require) => {
+
+const rank={UNKNOWN:0,TRANSITION:1,ACCUMULATION_PHASE_A:2,DISTRIBUTION_PHASE_A:2,
+  ACCUMULATION_PHASE_C:3,DISTRIBUTION_PHASE_C:3,ACCUMULATION_PHASE_D:4,DISTRIBUTION_PHASE_D:4,
+  ACCUMULATION:4,DISTRIBUTION:4,REACCUMULATION:4,REDISTRIBUTION:4,MARKUP:5,MARKDOWN:5};
+function buildCampaignState(previous, analysis) {
+  const now=Date.now(), phase=analysis.primary.phase;
+  const same=previous?.phase===phase;
+  const eventKeys=new Set(previous?.eventKeys||[]);
+  const fresh=(analysis.primary.events||[]).filter(x=>!eventKeys.has(`${x.type}:${x.time}`));
+  for(const e of fresh)eventKeys.add(`${e.type}:${e.time}`);
+  const history=[...(previous?.phaseHistory||[])];
+  if(!same)history.push({phase,at:now});
+  return {
+    phase,direction:analysis.primary.direction,phaseConfidence:analysis.phaseConfidence,
+    score:analysis.score,phaseAgeMs:same?(previous.phaseAgeMs||0)+(now-(previous.updatedAt||now)):0,
+    phaseHistory:history.slice(-30),eventKeys:[...eventKeys].slice(-100),
+    events:analysis.primary.events||[],liquidity:analysis.primary.liquidity||{},
+    maturity:Math.min(100,Math.round((rank[phase]||1)*16+Math.min(20,(history.length||1)*2))),
+    updatedAt:now,previousPhase:previous?.phase||null,
+    transition:!same
+  };
+}
+
+exports.buildCampaignState = buildCampaignState;
+});
+
+__define("wyckoff/campaign.js", (exports, require) => {
+const {atr, mean, pivots, clamp} = require("./indicators.js");
+
+
+const EVENT_LABELS = {
+  PS:'Preliminary Support candidate', SC:'Selling Climax candidate', BC:'Buying Climax candidate',
+  AR:'Automatic Rally/Reaction candidate', ST:'Secondary Test candidate',
+  SPRING:'Spring candidate', TEST:'Spring test candidate', UTAD:'Upthrust After Distribution candidate',
+  SOS:'Sign of Strength candidate', SOW:'Sign of Weakness candidate',
+  LPS:'Last Point of Support candidate', LPSY:'Last Point of Supply candidate',
+  ICE:'Range support breakdown', CREEK:'Range resistance breakout'
+};
+
+function candleStats(c, previous, avgVol) {
+  const spread=Math.max(c.high-c.low, Number.EPSILON);
+  return { spread, body:Math.abs(c.close-c.open), closePos:(c.close-c.low)/spread,
+    volumeRatio:avgVol>0?c.volume/avgVol:1,
+    tr:Math.max(spread,Math.abs(c.high-previous.close),Math.abs(c.low-previous.close)) };
+}
+
+function detectEvents(candles, rangeHigh, rangeLow, a) {
+  const events=[];
+  const start=Math.max(1,candles.length-80);
+  for(let i=start;i<candles.length;i++){
+    const c=candles[i], prev=candles[i-1];
+    const history=candles.slice(Math.max(0,i-20),i);
+    if(history.length<8)continue;
+    const avgVol=mean(history.slice(-20).map(x=>x.volume))||1;
+    const s=candleStats(c,prev,avgVol);
+    const localLow=Math.min(...history.map(x=>x.low));
+    const localHigh=Math.max(...history.map(x=>x.high));
+    const add=(type,quality,detail)=>events.push({type,time:c.time,index:i,price:c.close,
+      extreme:['SPRING','SC'].includes(type)?c.low:['UTAD','BC'].includes(type)?c.high:c.close,
+      volumeRatio:+s.volumeRatio.toFixed(2),quality,detail});
+
+    if(s.volumeRatio>=1.6 && s.spread>=a*.8 && c.closePos<=.35 && c.close<prev.close)
+      add('SC',Math.min(95,60+s.volumeRatio*8),'Wide-range high-volume decline; climax candidate');
+    if(s.volumeRatio>=1.6 && s.spread>=a*.8 && c.closePos>=.65 && c.close>prev.close)
+      add('BC',Math.min(95,60+s.volumeRatio*8),'Wide-range high-volume advance; climax candidate');
+    const priorSC=events.filter(e=>e.type==='SC').at(-1);
+    const priorBC=events.filter(e=>e.type==='BC').at(-1);
+    if(priorSC && i>priorSC.index && i-priorSC.index<=15 &&
+       c.close-priorSC.extreme>=a*1.5 && s.closePos>.55)
+      add('AR',Math.min(90,62+s.volumeRatio*5),'Automatic rally candidate following selling-climax candidate');
+    if(priorBC && i>priorBC.index && i-priorBC.index<=15 &&
+       priorBC.extreme-c.close>=a*1.5 && s.closePos<.45)
+      add('AR',Math.min(90,62+s.volumeRatio*5),'Automatic reaction candidate following buying-climax candidate');
+    if(c.low<localLow && c.close>localLow && c.closePos>.58 && s.volumeRatio>=1.05)
+      add('SPRING',Math.min(96,65+s.volumeRatio*7),'Undercut of local support followed by close back above');
+    if(c.high>localHigh && c.close<localHigh && c.closePos<.42 && s.volumeRatio>=1.05)
+      add('UTAD',Math.min(96,65+s.volumeRatio*7),'Break above local resistance followed by close back below');
+    if(c.close>localHigh && s.volumeRatio>1.05 && s.closePos>.62)
+      add('SOS',Math.min(94,58+s.volumeRatio*8),'Close above recent range with demand evidence');
+    if(c.close<localLow && s.volumeRatio>1.05 && s.closePos<.38)
+      add('SOW',Math.min(94,58+s.volumeRatio*8),'Close below recent range with supply evidence');
+    if(c.low<=rangeLow+a*.25 && c.close>c.open && s.volumeRatio<.9)
+      add('ST',68,'Low-volume retest near range support');
+    if(c.high>=rangeHigh-a*.25 && c.close<c.open && s.volumeRatio<.9)
+      add('ST',68,'Low-volume retest near range resistance');
+    if(c.close>c.open && c.low>Math.min(...history.slice(-5).map(x=>x.low)) && c.close>prev.close)
+      add('LPS',60,'Potential higher support after strength');
+    if(c.close<c.open && c.high<Math.max(...history.slice(-5).map(x=>x.high)) && c.close<prev.close)
+      add('LPSY',60,'Potential lower supply after weakness');
+  }
+  const unique=new Map();
+  for(const e of events)unique.set(`${e.type}:${e.time}`,e);
+  return [...unique.values()].sort((a,b)=>a.time-b.time);
+}
+
+function sequenceCampaign(events, candles, rangeHigh, rangeLow, direction) {
+  const recent=events.slice(-30);
+  const has=t=>recent.some(e=>e.type===t);
+  const lastIndex=t=>recent.filter(e=>e.type===t).at(-1)?.index ?? -1;
+  const spring=lastIndex('SPRING'), utad=lastIndex('UTAD');
+  const sos=lastIndex('SOS'), sow=lastIndex('SOW');
+  const sc=lastIndex('SC'), bc=lastIndex('BC');
+  const arCandidate=recent.find(e=>e.type==='AR' && e.index>(sc>=0?sc:bc));
+  const springTest= spring>=0 && recent.some(e=>e.type==='ST' && e.index>spring && e.index-spring<=18);
+  const utadTest= utad>=0 && recent.some(e=>e.type==='ST' && e.index>utad && e.index-utad<=18);
+  const last=candles.at(-1);
+  let phase='UNCONFIRMED', phaseStage='UNKNOWN', confidence=35, notes=[];
+  if(direction==='BULLISH'){
+    if(sc>=0 && arCandidate && arCandidate.index>sc){phase='ACCUMULATION';phaseStage='A';confidence=62;notes.push('Selling climax and subsequent automatic reaction candidates');}
+    if(arCandidate && has('ST') && lastIndex('ST')>arCandidate.index && sc>=0){phaseStage='B';confidence=70;notes.push('Automatic rally followed by secondary-test evidence');}
+    if(spring>=0 && (lastIndex('ST')<0 || spring>lastIndex('ST'))){phaseStage='C';confidence=springTest?82:72;notes.push(springTest?'Spring followed by a test candidate':'Spring candidate; test not yet confirmed');}
+    if(sos>spring && spring>=0){phaseStage='D';confidence=88;notes.push('Sign of Strength after Spring');}
+    if(phaseStage==='D' && last.close>rangeHigh){phaseStage='E';confidence=92;notes.push('Markup transition above range resistance');}
+    if(phaseStage==='UNKNOWN' && direction==='BULLISH')phaseStage='DEVELOPING';
+  } else if(direction==='BEARISH'){
+    if(bc>=0 && arCandidate && arCandidate.index>bc){phase='DISTRIBUTION';phaseStage='A';confidence=62;notes.push('Buying climax and subsequent automatic reaction candidates');}
+    if(arCandidate && has('ST') && lastIndex('ST')>arCandidate.index && bc>=0){phaseStage='B';confidence=70;notes.push('Automatic reaction followed by secondary-test evidence');}
+    if(utad>=0 && (lastIndex('ST')<0 || utad>lastIndex('ST'))){phaseStage='C';confidence=utadTest?82:72;notes.push(utadTest?'UTAD followed by a test candidate':'UTAD candidate; test not yet confirmed');}
+    if(sow>utad && utad>=0){phaseStage='D';confidence=88;notes.push('Sign of Weakness after UTAD');}
+    if(phaseStage==='D' && last.close<rangeLow){phaseStage='E';confidence=92;notes.push('Markdown transition below range support');}
+    if(phaseStage==='UNKNOWN' && direction==='BEARISH')phaseStage='DEVELOPING';
+  }
+  if(phase==='UNCONFIRMED' && phaseStage!=='UNKNOWN')phase=direction==='BULLISH'?'ACCUMULATION_CANDIDATE':'DISTRIBUTION_CANDIDATE';
+  return {campaign:phase,phaseStage,confidence,notes,springTestConfirmed:springTest,utadTestConfirmed:utadTest,
+    eventIndices:{sc,bc,spring,utad,sos,sow},lastEvent:recent.at(-1)||null};
+}
+
+function detectLiquidityPools(candles, timeframe, exchange, symbol) {
+  if(candles.length<35)return [];
+  const a=atr(candles,14)||0, {highs,lows}=pivots(candles,3,3);
+  const latest=candles.at(-1).close, tolerance=Math.max(a*.18,latest*.0005);
+  const pools=[];
+  const addClusters=(points,side)=>{
+    const used=new Set();
+    for(let i=0;i<points.length;i++){
+      if(used.has(i))continue;
+      const group=[points[i]];
+      for(let j=i+1;j<points.length;j++)if(Math.abs(points[j].price-points[i].price)<=tolerance){group.push(points[j]);used.add(j);}
+      const level=group.reduce((s,x)=>s+x.price,0)/group.length;
+      if((side==='BUY_SIDE'&&level<=latest)||(side==='SELL_SIDE'&&level>=latest))continue;
+      if(group.length<2 && candles.length-points[i].index>25)continue;
+      const source=group.at(-1);
+      pools.push({poolId:`${side}:${source.time}`,side,level:+level.toPrecision(10),touches:group.length,
+        sourceTime:source.time,timeframe,status:'PENDING',sweptAt:null});
+    }
+  };
+  addClusters(highs.slice(-25),'BUY_SIDE');
+  addClusters(lows.slice(-25),'SELL_SIDE');
+  return pools.sort((a,b)=>a.level-b.level).slice(-20);
+}
+
+function analyzeCampaign(candles, timeframe='4h') {
+  if(!candles||candles.length<90)return {phase:'UNKNOWN',direction:'NEUTRAL',confidence:0,phaseStage:'UNKNOWN',events:[],pools:[],reason:'At least 90 candles required'};
+  const closed=candles.slice(0,-1);
+  const recent=closed.slice(-60), prior=closed.slice(-120,-60);
+  const a=atr(closed,14), last=closed.at(-1);
+  const rangeHigh=Math.max(...recent.map(x=>x.high)), rangeLow=Math.min(...recent.map(x=>x.low));
+  const highs=pivots(closed).highs.slice(-8).map(x=>x.price);
+  const lows=pivots(closed).lows.slice(-8).map(x=>x.price);
+  const trend=(last.close-closed.at(-21).close)/(a||1);
+  const avgVol=mean(recent.slice(-21,-1).map(x=>x.volume))||1;
+  const volRatio=last.volume/avgVol;
+  const events=detectEvents(closed,rangeHigh,rangeLow,a);
+  const spring=events.some(e=>e.type==='SPRING'&&e.index>=closed.length-12);
+  const utad=events.some(e=>e.type==='UTAD'&&e.index>=closed.length-12);
+  const sos=events.some(e=>e.type==='SOS'&&e.index>=closed.length-8);
+  const sow=events.some(e=>e.type==='SOW'&&e.index>=closed.length-8);
+  let direction='NEUTRAL';
+  if(spring||sos||trend>2.2)direction='BULLISH';
+  if(utad||sow||trend< -2.2)direction='BEARISH';
+  if(spring&&utad)direction='NEUTRAL';
+  const sequence=sequenceCampaign(events,closed,rangeHigh,rangeLow,direction);
+  const poolList=detectLiquidityPools(closed,timeframe,'','');
+  const pools=poolList.map(p=>{
+    const swept=closed.some(c=>c.time>p.sourceTime&&(p.side==='BUY_SIDE'?c.high>=p.level&&c.close<p.level:c.low<=p.level&&c.close>p.level));
+    return {...p,status:swept?'SWEPT':'PENDING',sweptAt:swept?closed.filter(c=>c.time>p.sourceTime&&(p.side==='BUY_SIDE'?c.high>=p.level&&c.close<p.level:c.low<=p.level&&c.close>p.level)).at(-1)?.time:null};
+  });
+  const swept=pools.filter(p=>p.status==='SWEPT').length;
+  const directionalSide=direction==='BULLISH'?'SELL_SIDE':direction==='BEARISH'?'BUY_SIDE':null;
+  const directionalPools=pools.filter(p=>p.side===directionalSide);
+  const directionalSwept=directionalPools.filter(p=>p.status==='SWEPT').length;
+  const directionalLiquidity={side:directionalSide,total:directionalPools.length,swept:directionalSwept,
+    pending:directionalPools.length-directionalSwept,
+    completion:directionalPools.length?Math.round(directionalSwept/directionalPools.length*100):0,
+    pools:directionalPools};
+  const structureScore=Math.min(100,45+(sos||sow?25:0)+(spring||utad?20:0));
+  const effortScore=Math.min(100,45+(volRatio>1.4?20:0)+(Math.abs(trend)>2?15:0));
+  const liquidityScore=pools.length?Math.round(swept/pools.length*100):30;
+  const eventScore=Math.min(100,45+Math.min(5,events.length)*9);
+  const phaseConfidence=sequence.confidence;
+  const score=Math.round(phaseConfidence*.22+structureScore*.20+effortScore*.15+liquidityScore*.15+eventScore*.18+Math.min(100,Math.abs(trend)*15)*.10);
+  return {phase:sequence.campaign,direction,phaseStage:sequence.phaseStage,confidence:phaseConfidence,score,
+    range:{high:rangeHigh,low:rangeLow},atr:a,trendAtr:+trend.toFixed(2),volumeRatio:+volRatio.toFixed(2),
+    events,sequence,pools,directionalLiquidity,liquidity:{total:pools.length,swept,pending:pools.length-swept,completion:pools.length?Math.round(swept/pools.length*100):0},
+    metrics:{structureScore,effortScore,eventScore,liquidityScore},timeframe,
+    reason:sequence.notes.join('; ')||'No complete Wyckoff event sequence established'};
+}
+
+exports.detectLiquidityPools = detectLiquidityPools;
+exports.analyzeCampaign = analyzeCampaign;
+});
+
+__define("wyckoff/confidence.js", (exports, require) => {
+const {clamp} = require("./indicators.js");
+
+function scoreCampaign({phaseConfidence=0,eventSequence=0,effortResult=0,
+  volumeQuality=0,liquidityCompletion=0,multiTimeframe=0,structure=0,entryQuality=0}){
+  const components={
+    phaseIdentification:{weight:15,value:phaseConfidence},
+    eventSequence:{weight:15,value:eventSequence},
+    effortVersusResult:{weight:12,value:effortResult},
+    volumeQuality:{weight:12,value:volumeQuality},
+    liquidityCompletion:{weight:15,value:liquidityCompletion},
+    multiTimeframe:{weight:12,value:multiTimeframe},
+    structure:{weight:10,value:structure},
+    entryQuality:{weight:9,value:entryQuality}
+  };
+  const weighted=Object.values(components).reduce((s,x)=>s+x.weight*x.value/100,0);
+  return {score:clamp(Math.round(weighted)),components,
+    interpretation:'Heuristic evidence score, not a calibrated probability. Validate by out-of-sample testing.'};
+}
+
+exports.scoreCampaign = scoreCampaign;
+});
+
+__define("wyckoff/engine.js", (exports, require) => {
+const {analyzeCampaign} = require("./campaign.js");
+const {clamp} = require("./indicators.js");
+const {evaluateStageExecution} = require("./stage-execution.js");
+
+
+
+
+function analyzeWyckoff(timeframes, primaryTf='4h') {
+  const frames={};
+  for(const [tf,candles] of Object.entries(timeframes))frames[tf]=analyzeCampaign(candles,tf);
+  const primary=frames[primaryTf]||frames['4h']||frames[Object.keys(frames)[0]]||{phase:'UNKNOWN',confidence:0,direction:'NEUTRAL',events:[],pools:[]};
+  const all=Object.values(frames).filter(x=>x.direction!=='NEUTRAL');
+  const aligned=all.length?all.filter(x=>x.direction===primary.direction).length/all.length:0;
+  const entry=frames['5m']||frames['15m']||primary;
+  const directionalConfirm=primary.direction==='BULLISH'
+    ?entry.events.some(x=>['SOS','LPS','SPRING'].includes(x.type))
+    :primary.direction==='BEARISH'
+      ?entry.events.some(x=>['SOW','LPSY','UTAD'].includes(x.type)):false;
+  const score=clamp(Math.round(primary.score*.75+aligned*100*.25));
+  primary.execution=evaluateStageExecution(primary,timeframes[primaryTf]||[]);
+  return {primary,frames,score,phaseConfidence:primary.confidence,
+    multiTimeframeAlignment:+(aligned*100).toFixed(1),directionalConfirm,
+    eligibleHypothesis:['ACCUMULATION','ACCUMULATION_CANDIDATE','DISTRIBUTION','DISTRIBUTION_CANDIDATE'].includes(primary.phase)};
+}
+
+exports.analyzeWyckoff = analyzeWyckoff;
+});
+
+__define("wyckoff/event-sequencer.js", (exports, require) => {
+const {mean, atr, pivots, clamp} = require("./indicators.js");
+
+
+const percentile = (values, p) => {
+  if (!values.length) return 0;
+  const s=[...values].sort((a,b)=>a-b);
+  return s[Math.min(s.length-1, Math.floor((s.length-1)*p))];
+};
+const candleStats = (c, prevClose) => {
+  const spread=Math.max(c.high-c.low, 1e-12);
+  return {spread, closePos:(c.close-c.low)/spread, body:Math.abs(c.close-c.open),
+    tr:Math.max(spread,Math.abs(c.high-prevClose),Math.abs(c.low-prevClose))};
+};
+
+/**
+ * Heuristic Wyckoff event catalogue. Events are hypotheses based on OHLCV,
+ * not proof of operator identity or institutional intent.
+ */
+function sequenceWyckoffEvents(candles, lookback=180) {
+  const cs=(candles||[]).slice(0,-1).slice(-lookback);
+  if(cs.length<50) return {events:[],phase:'UNKNOWN',confidence:0,range:null,diagnostics:['Insufficient closed candles']};
+  const a=atr(cs,14)||0;
+  const volBase=mean(cs.slice(-31,-1).map(x=>x.volume))||1;
+  const recent=cs.slice(-60);
+  const rangeHigh=percentile(recent.map(x=>x.high),.95);
+  const rangeLow=percentile(recent.map(x=>x.low),.05);
+  const rangeWidth=Math.max(rangeHigh-rangeLow,a);
+  const pp=pivots(cs,3,3);
+  const events=[];
+  const add=(type,i,strength,detail)=>events.push({type,index:i,time:cs[i].time,price:cs[i].close,
+    strength:clamp(Math.round(strength)),detail});
+  for(let i=Math.max(20,cs.length-90);i<cs.length;i++){
+    const c=cs[i], prev=cs[i-1], st=candleStats(c,prev.close);
+    const avgVol=mean(cs.slice(Math.max(0,i-20),i).map(x=>x.volume))||volBase;
+    const vr=c.volume/(avgVol||1);
+    const prior=cs.slice(Math.max(0,i-20),i);
+    const priorLow=prior.length?Math.min(...prior.map(x=>x.low)):c.low;
+    const priorHigh=prior.length?Math.max(...prior.map(x=>x.high)):c.high;
+    const nearLow=c.close<=rangeLow+rangeWidth*.30;
+    const nearHigh=c.close>=rangeHigh-rangeWidth*.30;
+    const downMove=(cs[Math.max(0,i-8)]?.close-c.close)/(a||1);
+    const upMove=(c.close-cs[Math.max(0,i-8)]?.close)/(a||1);
+    if(vr>1.8 && st.spread>a*.9 && st.closePos>.55 && downMove>1.2 && nearLow)
+      add('SELLING_CLIMAX_CANDIDATE',i,65+Math.min(25,vr*5),'High effort after decline with close off the low');
+    if(vr>1.8 && st.spread>a*.9 && st.closePos<.45 && upMove>1.2 && nearHigh)
+      add('BUYING_CLIMAX_CANDIDATE',i,65+Math.min(25,vr*5),'High effort after advance with close off the high');
+    if(c.low<priorLow && c.close>priorLow && st.closePos>.55)
+      add('SPRING_CANDIDATE',i,72+Math.min(20,st.closePos*20),'Undercut of local support followed by reclaim');
+    if(c.high>priorHigh && c.close<priorHigh && st.closePos<.45)
+      add('UPTHRUST_CANDIDATE',i,72+Math.min(20,(1-st.closePos)*20),'Break above local resistance followed by rejection');
+    if(vr<.75 && nearLow && c.close>c.open && c.low>=priorLow-a*.15)
+      add('SECONDARY_TEST_CANDIDATE',i,60,'Low-volume test near support');
+    if(vr<.75 && nearHigh && c.close<c.open && c.high<=priorHigh+a*.15)
+      add('SECONDARY_TEST_CANDIDATE',i,60,'Low-volume test near resistance');
+    const breakoutHigh=Math.max(...cs.slice(Math.max(0,i-15),i).map(x=>x.high));
+    const breakoutLow=Math.min(...cs.slice(Math.max(0,i-15),i).map(x=>x.low));
+    if(c.close>breakoutHigh && vr>1.15 && st.closePos>.65)
+      add('SIGN_OF_STRENGTH_CANDIDATE',i,70+Math.min(20,vr*4),'Close above local range with expanding participation');
+    if(c.close<breakoutLow && vr>1.15 && st.closePos<.35)
+      add('SIGN_OF_WEAKNESS_CANDIDATE',i,70+Math.min(20,vr*4),'Close below local range with expanding participation');
+    if(vr>1.5 && st.closePos>.60 && c.close>=prev.close && c.close<c.open)
+      add('POTENTIAL_BUYING_ABSORPTION',i,62,'High volume with limited downside follow-through');
+    if(vr>1.5 && st.closePos<.40 && c.close<=prev.close && c.close>c.open)
+      add('POTENTIAL_SELLING_ABSORPTION',i,62,'High volume with limited upside follow-through');
+  }
+  const unique=[];
+  for(const e of events){
+    const prev=unique.at(-1);
+    if(prev && prev.type===e.type && e.index-prev.index<=2){
+      if(e.strength>prev.strength)unique[unique.length-1]=e;
+    } else unique.push(e);
+  }
+  const tail=unique.slice(-20);
+  const types=tail.map(x=>x.type);
+  const has=(...names)=>names.some(n=>types.includes(n));
+  let phase='TRANSITION',confidence=45;
+  if(has('SPRING_CANDIDATE')&&has('SIGN_OF_STRENGTH_CANDIDATE')){phase='ACCUMULATION_PHASE_D';confidence=82;}
+  else if(has('SPRING_CANDIDATE')){phase='ACCUMULATION_PHASE_C';confidence=73;}
+  else if(has('SELLING_CLIMAX_CANDIDATE')){phase='ACCUMULATION_PHASE_A';confidence=65;}
+  else if(has('UPTHRUST_CANDIDATE')&&has('SIGN_OF_WEAKNESS_CANDIDATE')){phase='DISTRIBUTION_PHASE_D';confidence=82;}
+  else if(has('UPTHRUST_CANDIDATE')){phase='DISTRIBUTION_PHASE_C';confidence=73;}
+  else if(has('BUYING_CLIMAX_CANDIDATE')){phase='DISTRIBUTION_PHASE_A';confidence=65;}
+  return {events:tail,phase,confidence,range:{high:rangeHigh,low:rangeLow,width:rangeWidth},
+    diagnostics:[`Closed bars analysed: ${cs.length}`,`ATR: ${a}`,`Volume baseline: ${volBase}`,
+      `Detected event hypotheses: ${tail.length}`,`Pivot highs: ${pp.highs.length}`,`Pivot lows: ${pp.lows.length}`]};
+}
+
+exports.sequenceWyckoffEvents = sequenceWyckoffEvents;
+});
+
+__define("wyckoff/indicators.js", (exports, require) => {
+
+const mean = a => a.length?a.reduce((s,x)=>s+x,0)/a.length:0;
+function atr(candles,n=14){
+  if(candles.length<n+1)return 0;
+  const tr=candles.slice(-n).map((c,i)=>{const prev=candles[candles.length-n+i-1]?.close??c.close;return Math.max(c.high-c.low,Math.abs(c.high-prev),Math.abs(c.low-prev));});
+  return mean(tr);
+}
+function pivots(candles,left=3,right=3){
+  const highs=[],lows=[];
+  for(let i=left;i<candles.length-right;i++){
+    const c=candles[i], prior=candles.slice(i-left,i), next=candles.slice(i+1,i+right+1);
+    if(prior.every(x=>c.high>x.high)&&next.every(x=>c.high>=x.high))highs.push({index:i,price:c.high,time:c.time});
+    if(prior.every(x=>c.low<x.low)&&next.every(x=>c.low<=x.low))lows.push({index:i,price:c.low,time:c.time});
+  }
+  return {highs,lows};
+}
+function clamp(n,min=0,max=100){return Math.max(min,Math.min(max,n));}
+
+exports.mean = mean;
+exports.atr = atr;
+exports.pivots = pivots;
+exports.clamp = clamp;
+});
+
+__define("wyckoff/liquidity-map.js", (exports, require) => {
+const {pivots, clamp} = require("./indicators.js");
+
+
+/**
+ * Builds directional liquidity candidates from confirmed pivots and equal-level
+ * clusters. Pools are price zones, not guaranteed future destinations.
+ */
+function mapLiquidityPools(candles, direction, toleranceAtr=0.20, atrValue=0) {
+  const cs=(candles||[]).slice(0,-1);
+  if(cs.length<30) return {pools:[],swept:[],remaining:[],completion:0};
+  const current=cs.at(-1).close, side=direction==='BULLISH'?'SELL_SIDE':'BUY_SIDE';
+  const pp=pivots(cs,3,3);
+  const recentStart=Math.max(0,cs.length-100);
+  const maxDistance=Math.max(atrValue*10,current*.08);
+  const raw=(direction==='BULLISH'?pp.lows:pp.highs)
+    .map(p=>({price:p.price,time:p.time,index:p.index}))
+    .filter(p=>p.index>=recentStart)
+    .filter(p=>direction==='BULLISH'?p.price<current&&current-p.price<=maxDistance:
+      p.price>current&&p.price-current<=maxDistance)
+    .slice(-18);
+  const tol=Math.max(atrValue*toleranceAtr,current*.0008);
+  const clusters=[];
+  for(const p of raw){
+    let c=clusters.find(x=>Math.abs(x.price-p.price)<=tol);
+    if(!c)clusters.push(c={price:p.price,levels:[],firstTime:p.time});
+    c.levels.push(p); c.price=c.levels.reduce((s,x)=>s+x.price,0)/c.levels.length;
+  }
+  const pools=clusters.map((c,i)=>{
+    const later=cs.filter(x=>x.time>Math.max(...c.levels.map(y=>y.time)));
+    const swept=direction==='BULLISH'?later.some(x=>x.low<c.price-tol*.15 && x.close>c.price):
+      later.some(x=>x.high>c.price+tol*.15 && x.close<c.price);
+    return {id:`${side}-${i}-${Math.round(c.price*1e8)}`,side,price:c.price,
+      touches:c.levels.length,firstSeen:c.firstTime,swept,
+      status:swept?'SWEPT':'PENDING',
+      strength:clamp(45+c.levels.length*12+(c.levels.length>=2?10:0))};
+  }).sort((a,b)=>direction==='BULLISH'?b.price-a.price:a.price-b.price);
+  const swept=pools.filter(x=>x.swept), remaining=pools.filter(x=>!x.swept);
+  return {side,pools,swept,remaining,completion:pools.length?Math.round(swept.length/pools.length*100):0,
+    policyNote:'Candidate liquidity levels derived from price pivots; not verified resting orders.'};
+}
+
+exports.mapLiquidityPools = mapLiquidityPools;
+});
+
+__define("wyckoff/stage-execution.js", (exports, require) => {
+const {clamp} = require("./indicators.js");
+
+
+const STAGE_GUIDANCE = {
+  A: 'OBSERVE: establish the preliminary stopping action and automatic reaction; do not chase.',
+  B: 'BUILD: map the trading range, effort/result and liquidity; wait for a terminal test.',
+  C: 'TEST: require a Spring/UTAD and a successful low-effort retest before arming.',
+  D: 'CONFIRM: require SOS/SOW followed by a supporting LPS/LPSY hold and directional close.',
+  E: 'CONTINUE: manage continuation only while structure and campaign invalidation remain intact.'
+};
+
+/** Stage-aware decision support. It does not send orders or claim participant identity. */
+function evaluateStageExecution(primary, candles=[]) {
+  const direction=primary?.direction||'NEUTRAL';
+  const events=primary?.events||[];
+  const stage=primary?.phaseStage||'UNKNOWN';
+  const closed=(candles||[]).slice(0,-1);
+  const last=closed.at(-1);
+  const event=(type)=>events.filter(e=>e.type===type).at(-1);
+  const spring=event('SPRING'), utad=event('UTAD');
+  const test=events.some(e=>e.type==='ST' && ((spring&&e.index>spring.index)||(utad&&e.index>utad.index)));
+  const strength=event(direction==='BULLISH'?'SOS':'SOW');
+  const continuation=event(direction==='BULLISH'?'LPS':'LPSY');
+  let invalidated=false, invalidationReason=null;
+  if(last&&direction==='BULLISH'&&spring&&last.close<spring.extreme){invalidated=true;invalidationReason='Close below Spring extreme';}
+  if(last&&direction==='BEARISH'&&utad&&last.close>utad.extreme){invalidated=true;invalidationReason='Close above UTAD extreme';}
+  let status='WATCH', reason=STAGE_GUIDANCE[stage]||'WAIT: campaign phase is not sufficiently identified.';
+  if(invalidated){status='INVALIDATED';reason=invalidationReason;}
+  else if(stage==='C'&&test){status='ARMED';reason='Terminal event has a subsequent test candidate; wait for Phase D strength/weakness.';}
+  else if(['D','E'].includes(stage)&&strength&&continuation&&continuation.index>strength.index){
+    status='READY';reason=stage==='E'?'Continuation evidence after range transition.':'Strength/weakness followed by LPS/LPSY continuation hold.';
+  } else if(stage==='D'){
+    status='ARMED';reason='Phase D identified; waiting for post-SOS/SOW LPS/LPSY hold.';
+  }
+  const evidence={terminalEvent:direction==='BULLISH'?spring?.type||null:utad?.type||null,
+    successfulTest:test,strengthEvent:strength?.type||null,continuationEvent:continuation?.type||null,
+    lastClosedCandleTime:last?.time||null};
+  return {stage,status,reason,invalidationReason,canAlert:status==='READY',evidence,
+    score:clamp((stage==='E'?35:stage==='D'?25:stage==='C'?15:stage==='B'?8:0)+
+      (test?15:0)+(strength?20:0)+(continuation?20:0)+(!invalidated?10:0)),
+    executionPolicy:'Alert-only. No exchange order placement.'};
+}
+
+exports.evaluateStageExecution = evaluateStageExecution;
+});
+
+// Start the same full scanner, health endpoint and Telegram polling loop as the multi-file edition.
+const { config } = __require('index.js', './config.js');
+const { initDb, closeDb } = __require('index.js', './database/store.js');
+const { startTelegram, stopTelegram } = __require('index.js', './telegram/bot.js');
+const { startServer, updateHealth } = __require('index.js', './server.js');
+const { runScan } = __require('index.js', './scanner/scan.js');
+const { log } = __require('index.js', './logger.js');
+let scanTimer = null;
+async function main() {
+  await initDb(); startServer(); startTelegram(); updateHealth({ running: true });
+  log.info('Wyckoff Institutional Stage Execution starting', `exchanges=${config.exchanges.join(',')}`, `timeframes=${config.timeframes.join(',')}`);
+  await runScan(); scanTimer = setInterval(() => runScan(), config.scanIntervalMs);
+}
+async function shutdown(signal) {
+  log.warn(`Received ${signal}; shutting down`); if (scanTimer) clearInterval(scanTimer);
+  stopTelegram(); updateHealth({ running: false }); await closeDb(); process.exit(0);
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+main().catch(e => { log.error('Fatal startup error', e.stack || e.message); process.exit(1); });
